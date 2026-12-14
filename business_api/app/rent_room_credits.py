@@ -5,6 +5,8 @@ from typing import Literal
 from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from .rent_room_product import FREE_CREDITS
+
 
 class MigrationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -51,9 +53,15 @@ class CreditWallets:
         wallet = db.execute("SELECT * FROM rr_credit_wallets WHERE account=?", (account,)).fetchone()
         if not wallet:
             return {"version": 1, "migrated": False}
+        membership_mode = self.ledger.membership_enabled()
+        if membership_mode:
+            membership = self.ledger.membership(account)
+            if membership["plan"] != "free":
+                return {"version": 1, "migrated": True, "membership": membership,
+                        "freeRemaining": 0, "remaining": 0, "unlimited": membership["plan"] != "expired"}
         # Each verified order is counted once, including old orders paid after
         # migration. Refunds remove their grant without deleting housing data.
-        paid = db.execute("SELECT coalesce(sum(pack_size),0) FROM rr_orders WHERE account=? AND state='paid'", (account,)).fetchone()[0]
+        paid = 0 if membership_mode else db.execute("SELECT coalesce(sum(pack_size),0) FROM rr_orders WHERE account=? AND state='paid'", (account,)).fetchone()[0]
         spent = db.execute("SELECT count(*) FROM rr_credit_operations WHERE account=? AND state IN ('reserved','committed')", (account,)).fetchone()[0]
         guest_used = db.execute("SELECT coalesce(sum(debited),0) FROM rr_guest_credit_claims WHERE account=?", (account,)).fetchone()[0]
         return {"version": 1, "migrated": True,
@@ -113,7 +121,7 @@ class CreditWallets:
                 if recent >= 100:
                     raise ValueError("操作过于频繁，请稍后重试")
             if action == "reserve" and state is None:
-                if not balance["remaining"]:
+                if not balance.get("unlimited") and not balance["remaining"]:
                     raise ValueError("房源点数不足，请先购买房源点数")
                 state = "reserved"
             elif action == "commit":
@@ -135,6 +143,8 @@ class CreditWallets:
 
 def install_credit_routes(app, ledger, current_session, settings):
     wallets = CreditWallets(ledger)
+    if settings.membership_enabled:
+        ledger.enable_memberships()
 
     def require_version(request, session):
         if request.headers.get("x-rent-room-capacity-version") != "3" or session["provider"] != "wechat":
@@ -143,7 +153,8 @@ def install_credit_routes(app, ledger, current_session, settings):
     @app.post("/api/rent-room/credits/migrate")
     async def migrate(body: MigrationRequest, request: Request, session=Depends(current_session)):
         require_version(request, session)
-        return {"credits": wallets.migrate(session["account"], body.active, settings.free_capacity)}
+        free = FREE_CREDITS if ledger.membership_enabled() else settings.free_capacity
+        return {"credits": wallets.migrate(session["account"], body.active, free)}
 
     @app.post("/api/rent-room/credits/guest-claims")
     async def inherit_guest(body: GuestClaimRequest, request: Request, session=Depends(current_session)):

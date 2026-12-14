@@ -1,4 +1,12 @@
-# 寻居房源包服务
+# 看房搭子房源会员服务
+
+## 会员切换（需单独部署）
+
+切换前，在微信正式环境配置三种道具直购商品，单位为分：`room_member_week` 600（7 天），`room_member_year` 2400（365 天），`room_member_lifetime` 4800（永久）。不签约、不自动续费。先核对商品、停卖旧点数包并备份数据库，再在独立服务设置 `RENT_ROOM_MEMBERSHIP_ENABLED=true`。需要同时满足原有支付开关、密钥及平台条件。旧端仍可查询历史订单，但须更新到会员版才能购买和使用无限权益。
+
+首次启用在事务中建立 `rr_lifetime_whitelist`，以数据库视图作为永久白名单：同账号的历史容量包、点数包只要有一笔经微信核实且未全额退款的付款就生效，不依赖剩余点数。旧版未结清单后续查单确认也纳入，全额退款后重新计算。新单不再签发旧低价商品，保留所有原订单。切换后把该开关关掉只暂停新销售，不能恢复低价下单；不得回滚到不识别会员订单的旧服务。
+
+v3 目录改为 `plans`。首次免费共 2 点，保留已用点数。会员钱包返回 `credits.membership.plan`（week、year、lifetime 或 expired）、`credits.unlimited` 和限期会员的 `expiresAt`（Unix 秒）。会员的 `remaining` 与 `freeRemaining` 均为 0，不以极大数模拟无限。服务端每次预留时按微信 `paid_time` 计算有效期，重复通知不顺延；到期后不能再新增，不返还未用点数，已保存的房源不删除。下文为切换前的兼容协议。
 
 `rent-room-api` 是同一服务器上的独立 FastAPI 进程，入口 `app.rent_room_main:app`。Caddy 将 `/api/rent-room/*` 优先路由至该进程，既有 TimeFragment、TestFlight、模型 API 和账本不变。服务不依赖模型或 Supabase，也不保存房源、答案或媒体。
 
