@@ -54,7 +54,7 @@ def test_membership_catalog_and_free_credits(sale):
 def test_verified_purchase_unlimited_expiry_and_refund(sale, product_id, settings):
     client, headers, ledger, provider = sale
     assert migration(client, headers, 0).json()["credits"]["remaining"] == 2
-    product = MEMBERSHIPS[product_id]
+    product = {**MEMBERSHIPS[product_id], "price": provider.prices[product_id]}
     order = checkout(client, headers, productId=product_id).json()
     assert order["credits"]["remaining"] == 2
     assert checkout(client, headers, productId=product_id).json()["orderId"] == order["orderId"]
@@ -83,6 +83,38 @@ def test_verified_purchase_unlimited_expiry_and_refund(sale, product_id, setting
     assert not after["unlimited"] and after["remaining"] == 0
     assert operation(client, headers, "reserve").status_code == 409
     assert migration(client, login(client, "B"), 0).json()["credits"]["remaining"] == 2
+
+
+def test_checkout_rechecks_platform_price_and_keeps_existing_payment_receipt(sale):
+    client, headers, ledger, provider = sale
+    migration(client, headers, 0)
+    sku = "room_member_year"
+    provider.prices = {sku: 1923}
+    catalog = client.get("/api/rent-room/catalog", headers=V3).json()
+    assert catalog["plans"] == [{"id": sku, "price": 1923, "days": 365, "plan": "year"}]
+    assert checkout(client, headers, productId="room_member_week").status_code == 503
+    provider.prices[sku] = 2014
+    order = checkout(client, headers, productId=sku).json()
+    assert json.loads(order["payment"]["signData"])["goodsPrice"] == 2014
+    provider.prices[sku] = 2801
+    assert checkout(client, headers, productId=sku).status_code == 409
+    assert ledger.by_id(order["orderId"])["price"] == 2014
+    provider.prices.clear()
+    assert not client.get("/api/rent-room/catalog", headers=V3).json()["available"]
+    assert checkout(client, headers, "other-request", productId=sku).status_code == 503
+    payment(order, provider, int(time.time()))
+    assert query(client, headers).json()["credits"]["unlimited"]
+
+
+@pytest.mark.parametrize("invalid", [None, 0, -1, True, 0.5, "900", 2 ** 31])
+def test_invalid_price_cannot_create_a_payment(sale, invalid):
+    client, headers, ledger, provider = sale
+    migration(client, headers, 0)
+    provider.prices = {"room_member_week": invalid}
+    catalog = client.get("/api/rent-room/catalog", headers=V3).json()
+    assert not catalog["available"] and catalog["plans"] == []
+    assert checkout(client, headers, productId="room_member_week").status_code == 503
+    assert not ledger.orders()
 
 
 def test_expiry_without_any_usage_retires_unused_grant_and_allows_repurchase(sale, monkeypatch):

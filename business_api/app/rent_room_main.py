@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .rent_room_payment_diagnostics import install_payment_diagnostics, payment_log, safe_text
 from .rent_room_settings import RentRoomSettings
 from .rent_room_apple_auth import install_apple_auth
-from .rent_room_product import FREE_CREDITS, MEMBERSHIPS, PRODUCT
+from .rent_room_product import FREE_CREDITS, MEMBERSHIPS, PRODUCT, valid_price
 from .rent_room_store import RentRoomStore
 from .rent_room_credits import install_credit_routes
 from .rent_room_wechat import SecurePush, WeChatUnavailable, WeChatVirtualPay, compact
@@ -218,9 +218,15 @@ def create_app(settings=None, *, provider=None, store=None, reconcile_interval=6
     async def catalog(request: Request):
         if ledger.membership_enabled():
             compatible = request.headers.get("x-rent-room-capacity-version") == "3"
-            available = compatible and settings.membership_enabled and settings.payment_ready
+            prices = {}
+            if compatible and settings.membership_enabled and settings.payment_ready:
+                with suppress(WeChatUnavailable):
+                    prices = await wechat.membership_prices()
+            plans = [{"id": key, **value, "price": prices[key]} for key, value in MEMBERSHIPS.items()
+                     if valid_price(prices.get(key))]
+            available = bool(plans)
             return {"available": available, "iosAvailable": available and settings.ios_payments_enabled,
-                    "plans": [{"id": key, **value} for key, value in MEMBERSHIPS.items()], **capacity_policy(request),
+                    "plans": plans, **capacity_policy(request),
                     **({"paymentDiagnostics": 1, "creditVersion": 1} if compatible else {})}
         return {"available": settings.payment_ready, "iosAvailable": settings.payment_ready and settings.ios_payments_enabled,
                 "product": PRODUCT, **capacity_policy(request),
@@ -290,8 +296,13 @@ def create_app(settings=None, *, provider=None, store=None, reconcile_interval=6
                     raise HTTPException(409, detail={"message": "商品已更新，请更新小程序后重试"})
                 if kind == "credits" and not wallets.snapshot(session["account"])["migrated"]:
                     raise HTTPException(409, detail={"message": "请先确认原有房源点数"})
+                price = None
+                if membership:
+                    price = (await wechat.membership_prices(checkout=True)).get(body.productId)
+                    if not valid_price(price):
+                        raise unavailable("会员价格暂不可用，请刷新后重试")
                 order = ledger.create_order(session, body.requestId, kind="membership" if membership else kind,
-                                            product_id=body.productId)
+                                            product_id=body.productId, membership_price=price)
             except ValueError as error:
                 raise HTTPException(429 if "频繁" in str(error) else 409, detail={"message": str(error)}) from error
             payment_log("checkout", order, platform=body.platform, state=order["state"])

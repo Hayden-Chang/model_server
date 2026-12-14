@@ -2,7 +2,18 @@
 
 ## 会员切换（需单独部署）
 
-切换前，在微信正式环境配置三种道具直购商品，单位为分：`room_member_week` 600（7 天），`room_member_year` 2400（365 天），`room_member_lifetime` 4800（永久）。不签约、不自动续费。先核对商品、停卖旧点数包并备份数据库，再在独立服务设置 `RENT_ROOM_MEMBERSHIP_ENABLED=true`。需要同时满足原有支付开关、密钥及平台条件。旧端仍可查询历史订单，但须更新到会员版才能购买和使用无限权益。
+微信道具直购有三档商品，分别为 `room_member_week`（7 天）、`room_member_year`（365 天）和 `room_member_lifetime`（永久）。均按次付费，不自动续费。先核对商品和发布回执、备份数据库并按发布计划停卖旧点数包，再在独立服务设置 `RENT_ROOM_MEMBERSHIP_ENABLED=true`。同时要求原有支付开关、密钥及平台条件就绪。旧端仍可查询历史订单，须更新到会员版才能购买和使用无限权益。
+
+### 同步微信商品和价格
+
+价格取自微信[上传任务查询](https://developers.weixin.qq.com/miniprogram/dev/server/API/VirtualPayment/api_query_upload_goods.html)的 `upload_item.price`（分）。[发布任务查询](https://developers.weixin.qq.com/miniprogram/dev/server/API/VirtualPayment/api_query_publish_goods.html)只有商品和发布状态。两者按任务返回，无法用商品 ID 随时重查完整价目表。服务端按商品保存这两种成功回执，并核对 AppID、OfferID、环境及商品 ID。
+
+1. Compose 将 `RENT_ROOM_MEMBERSHIP_CATALOG_PATH` 指向持久卷的 `/var/lib/rent-room/membership-wechat.json`。使用本次留存的三份上传回执初始化该文件，确保服务用户 10001 可读写。首次回执的 `publications` 为空，此时不会发起购买。不要覆盖已有发布回执或手填金额。
+2. 后续改价或新增商品时，每次上传完成后、开始下一次上传前，在对应服务容器内执行 `python -m app.rent_room_catalog upload room_member_week`，将参数替换为本次上传的商品 ID。命令从微信获取回执，同时停用该商品旧的发布确认。按顺序逐次执行。
+3. 经授权在微信发布后，立即按本次成功发布的 ID 运行 `python -m app.rent_room_catalog publish room_member_week`。同批多项可追加 ID。微信接口不提供上传与发布之间的版本号，必须确认本次发布已完成，避免重复使用同一 ID 的上一次发布结果。两个命令只读取微信任务和更新本地文件，都不会发布商品。
+4. 用请求头 `x-rent-room-capacity-version: 3` 核对 `GET /api/rent-room/catalog` 的 `plans`。目录成功结果最多缓存 15 秒，失败最多 3 秒。下单时跳过缓存，向微信复查最近两种任务。缺少匹配回执、最新报价冲突或查询失败时不签发该笔支付。每笔已建订单保持原价，查单、退款和恢复权益不依赖新价格。
+
+### 历史权益与接口
 
 首次启用在事务中建立 `rr_lifetime_whitelist`，以数据库视图作为永久白名单：同账号的历史容量包、点数包只要有一笔经微信核实且未全额退款的付款就生效，不依赖剩余点数。旧版未结清单后续查单确认也纳入，全额退款后重新计算。新单不再签发旧低价商品，保留所有原订单。切换后把该开关关掉只暂停新销售，不能恢复低价下单；不得回滚到不识别会员订单的旧服务。
 

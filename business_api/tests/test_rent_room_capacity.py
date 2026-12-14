@@ -32,6 +32,10 @@ class FakeWeChat:
         self.remote = {}
         self.queries = []
         self.deliveries = []
+        self.prices = {"room_member_week": 600, "room_member_year": 2400, "room_member_lifetime": 4800}
+
+    async def membership_prices(self, *, checkout=False):
+        return self.prices
 
     async def close(self):
         await self.signer.close()

@@ -5,7 +5,7 @@ import threading
 import time
 from pathlib import Path
 
-from .rent_room_product import FREE_CREDITS, MEMBERSHIPS, PRODUCT
+from .rent_room_product import FREE_CREDITS, MEMBERSHIPS, PRODUCT, valid_price
 
 
 class RentRoomStore:
@@ -163,9 +163,11 @@ class RentRoomStore:
         with self.lock:
             return self.db.execute("SELECT * FROM rr_orders WHERE id=?", (order_id,)).fetchone()
 
-    def create_order(self, session, request_id, *, kind="capacity", product_id=PRODUCT["id"]):
+    def create_order(self, session, request_id, *, kind="capacity", product_id=PRODUCT["id"], membership_price=None):
         if kind == "membership" and product_id in MEMBERSHIPS:
-            price, size = MEMBERSHIPS[product_id]["price"], 0
+            if not valid_price(membership_price):
+                raise ValueError("会员价格暂不可用")
+            price, size = membership_price, 0
         elif kind in ("capacity", "credits") and product_id == PRODUCT["id"]:
             price, size = PRODUCT["price"], PRODUCT["size"]
         else:
@@ -176,6 +178,8 @@ class RentRoomStore:
             if existing:
                 if existing["product_id"] != product_id:
                     raise ValueError("该订单对应其他商品，请刷新后重试")
+                if kind == "membership" and existing["state"] == "unpaid" and existing["price"] != price:
+                    raise ValueError("会员价格已更新，请确认后重新购买")
                 return existing
             if kind == "membership":
                 if self.membership(session["account"])["plan"] not in ("free", "expired"):

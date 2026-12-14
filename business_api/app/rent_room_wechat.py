@@ -11,6 +11,7 @@ from xml.etree import ElementTree as ET
 import httpx
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from .rent_room_catalog import confirmed_prices, read_catalog
 from .rent_room_payment_diagnostics import payment_log, safe_text
 
 class WeChatUnavailable(Exception):
@@ -28,6 +29,9 @@ class WeChatVirtualPay:
         self.access_token = ""
         self.token_expires = 0
         self.token_lock = asyncio.Lock()
+        self.goods_lock = asyncio.Lock()
+        self.cached_prices = {}
+        self.prices_until = 0
 
     async def close(self):
         await self.http.aclose()
@@ -74,8 +78,8 @@ class WeChatVirtualPay:
                 "paySig": self.signature("requestVirtualPayment&" + data),
                 "signature": hmac.new(session_key.encode(), data.encode(), hashlib.sha256).hexdigest()}
 
-    async def _post(self, path, order):
-        body = compact({"openid": order["openid"], "env": 0, "order_id": order["id"]})
+    async def _post(self, path, order=None):
+        body = compact({"env": 0} if order is None else {"openid": order["openid"], "env": 0, "order_id": order["id"]})
         started = time.monotonic()
         try:
             token = await self._token()
@@ -94,7 +98,7 @@ class WeChatVirtualPay:
                     payment_log("upstream_failed", order, api=path, errCode=code if type(code) is int else None,
                                 httpStatus=response.status_code, durationMs=int((time.monotonic()-started)*1000),
                                 errMsg=safe_text(data.get("errmsg", "") if isinstance(data, dict) else "invalid response",
-                                                 secrets=(order["openid"], token, self.settings.app_key.get_secret_value())))
+                                                 secrets=(order["openid"] if order else "", token, self.settings.app_key.get_secret_value())))
                     raise WeChatUnavailable("微信订单暂时无法确认，请稍后重试")
                 return data
         except (httpx.HTTPError, ValueError, KeyError) as error:
@@ -102,6 +106,26 @@ class WeChatVirtualPay:
                         httpStatus=error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None,
                         durationMs=int((time.monotonic()-started)*1000))
             raise WeChatUnavailable("微信订单暂时无法确认，请稍后重试") from error
+
+    async def goods_task(self, kind):
+        if kind not in ("upload", "publish"):
+            raise ValueError("Unexpected WeChat goods task")
+        return await self._post("/xpay/query_" + kind + "_goods")
+
+    async def membership_prices(self, *, checkout=False):
+        async with self.goods_lock:
+            if not checkout and time.monotonic() < self.prices_until:
+                return self.cached_prices.copy()
+            self.cached_prices = {}
+            try:
+                catalog = read_catalog(self.settings)
+                upload, publish = await asyncio.wait_for(asyncio.gather(
+                    self.goods_task("upload"), self.goods_task("publish")), timeout=5)
+                self.cached_prices = confirmed_prices(catalog, upload, publish)
+            except (OSError, ValueError, WeChatUnavailable):
+                self.cached_prices = {}
+            self.prices_until = time.monotonic() + (15 if self.cached_prices else 3)
+            return self.cached_prices.copy()
 
     async def query(self, order):
         result = (await self._post("/xpay/query_order", order)).get("order", {})
