@@ -5,7 +5,7 @@ import threading
 import time
 from pathlib import Path
 
-from .rent_room_product import PRODUCT
+from .rent_room_product import FREE_CREDITS, MEMBERSHIPS, PRODUCT, valid_price
 
 
 class RentRoomStore:
@@ -56,7 +56,8 @@ class RentRoomStore:
         for name, definition in (("product_id", "TEXT NOT NULL DEFAULT 'house-capacity-10'"),
                                  ("price", "INTEGER NOT NULL DEFAULT 190"),
                                  ("pack_size", "INTEGER NOT NULL DEFAULT 10"),
-                                 ("entitlement_kind", "TEXT NOT NULL DEFAULT 'capacity'")):
+                                 ("entitlement_kind", "TEXT NOT NULL DEFAULT 'capacity'"),
+                                 ("paid_at", "INTEGER")):
             if name not in columns:
                 self.db.execute(f"ALTER TABLE rr_orders ADD COLUMN {name} {definition}")
         self.db.commit()
@@ -112,6 +113,48 @@ class RentRoomStore:
         with self.lock:
             return self.db.execute("SELECT count(*) FROM rr_orders WHERE account=? AND state='paid' AND entitlement_kind='capacity'", (account,)).fetchone()[0]
 
+    def membership_enabled(self):
+        with self.lock:
+            return bool(self.db.execute("SELECT 1 FROM sqlite_master WHERE type='view' AND name='rr_lifetime_whitelist'").fetchone())
+
+    def enable_memberships(self):
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.membership_enabled():
+                return
+            self.db.execute("""
+                CREATE VIEW rr_lifetime_whitelist AS
+                SELECT DISTINCT account FROM rr_orders
+                WHERE state='paid' AND coalesce(wx_id,'')!=''
+                  AND entitlement_kind IN ('capacity','credits')
+                  AND product_id IN ('house-capacity-10','room_capacity_10')
+            """)
+            self.db.execute("UPDATE rr_credit_wallets SET free_grant=? WHERE free_grant<?", (FREE_CREDITS, FREE_CREDITS))
+
+    def membership(self, account):
+        with self.lock:
+            if self.db.execute("SELECT 1 FROM rr_lifetime_whitelist WHERE account=?", (account,)).fetchone():
+                return {"plan": "lifetime", "legacy": True}
+            orders = self.db.execute("""
+                SELECT product_id, paid_at, state FROM rr_orders
+                WHERE account=? AND entitlement_kind='membership' AND state IN ('paid','refunded')
+                  AND coalesce(wx_id,'')!='' ORDER BY paid_at,id
+            """, (account,)).fetchall()
+            if not orders:
+                return {"plan": "free"}
+            expires = 0
+            for order in orders:
+                if order["state"] != "paid":
+                    continue
+                product = MEMBERSHIPS[order["product_id"]]
+                if product["plan"] == "lifetime":
+                    return {"plan": "lifetime", "legacy": False}
+                expires = max(expires, order["paid_at"]) + product["days"] * 86400
+                plan = product["plan"]
+            if expires <= time.time():
+                return {"plan": "expired"}
+            return {"plan": plan, "expiresAt": expires}
+
     def order(self, account, request_id):
         with self.lock:
             return self.db.execute("SELECT * FROM rr_orders WHERE account=? AND request_id=?", (account, request_id)).fetchone()
@@ -120,21 +163,36 @@ class RentRoomStore:
         with self.lock:
             return self.db.execute("SELECT * FROM rr_orders WHERE id=?", (order_id,)).fetchone()
 
-    def create_order(self, session, request_id, *, kind="capacity"):
-        if kind not in ("capacity", "credits"):
+    def create_order(self, session, request_id, *, kind="capacity", product_id=PRODUCT["id"], membership_price=None):
+        if kind == "membership" and product_id in MEMBERSHIPS:
+            if not valid_price(membership_price):
+                raise ValueError("会员价格暂不可用")
+            price, size = membership_price, 0
+        elif kind in ("capacity", "credits") and product_id == PRODUCT["id"]:
+            price, size = PRODUCT["price"], PRODUCT["size"]
+        else:
             raise ValueError("购买类型无效")
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             existing = self.order(session["account"], request_id)
             if existing:
+                if existing["product_id"] != product_id:
+                    raise ValueError("该订单对应其他商品，请刷新后重试")
+                if kind == "membership" and existing["state"] == "unpaid" and existing["price"] != price:
+                    raise ValueError("会员价格已更新，请确认后重新购买")
                 return existing
+            if kind == "membership":
+                if self.membership(session["account"])["plan"] not in ("free", "expired"):
+                    raise ValueError("会员已开通，请刷新会员状态")
+            elif self.membership_enabled():
+                raise ValueError("旧点数包已下架，请更新小程序")
             recent = self.db.execute("SELECT count(*) FROM rr_orders WHERE account=? AND created>?", (
                 session["account"], int(time.time()) - 300)).fetchone()[0]
             if recent >= 10:
                 raise ValueError("下单过于频繁，请稍后重试")
             self.db.execute("INSERT INTO rr_orders(id,account,openid,request_id,created,product_id,price,pack_size,entitlement_kind) VALUES (?,?,?,?,?,?,?,?,?)", (
                 secrets.token_hex(16), session["account"], session["openid"], request_id, int(time.time()),
-                PRODUCT["id"], PRODUCT["price"], PRODUCT["size"], kind))
+                product_id, price, size, kind))
             return self.order(session["account"], request_id)
 
     def orders(self, account=None, *, limit=10):
@@ -145,7 +203,7 @@ class RentRoomStore:
         with self.lock, self.db:
             self.db.execute("UPDATE rr_orders SET last_checked=? WHERE id=?", (int(time.time()) - 300 + retry_after, order_id))
 
-    def apply(self, order_id, state, wx_id=None):
+    def apply(self, order_id, state, wx_id=None, *, paid_at=None):
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             row = self.by_id(order_id)
@@ -157,7 +215,13 @@ class RentRoomStore:
             if state in ("unpaid", "pending", "closed") and row["state"] == "paid":
                 self.checked(order_id)
                 return
-            self.db.execute("UPDATE rr_orders SET state=?, wx_id=coalesce(?,wx_id), last_checked=? WHERE id=?", (state, wx_id, int(time.time()), order_id))
+            if row["entitlement_kind"] == "membership" and state == "paid":
+                if type(paid_at) is not int or not 0 < paid_at <= int(time.time()) + 60 or not wx_id:
+                    raise ValueError("Missing verified payment time")
+                if row["paid_at"] is not None and row["paid_at"] != paid_at:
+                    raise ValueError("Verified payment time cannot change")
+            self.db.execute("UPDATE rr_orders SET state=?, wx_id=coalesce(?,wx_id), paid_at=coalesce(paid_at,?), last_checked=? WHERE id=?",
+                            (state, wx_id, paid_at, int(time.time()), order_id))
 
     def refund(self, order_id, event):
         """Accept only authenticated final notifications, never a client claim."""

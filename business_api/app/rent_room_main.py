@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .rent_room_payment_diagnostics import install_payment_diagnostics, payment_log, safe_text
 from .rent_room_settings import RentRoomSettings
 from .rent_room_apple_auth import install_apple_auth
-from .rent_room_product import PRODUCT
+from .rent_room_product import FREE_CREDITS, MEMBERSHIPS, PRODUCT, valid_price
 from .rent_room_store import RentRoomStore
 from .rent_room_credits import install_credit_routes
 from .rent_room_wechat import SecurePush, WeChatUnavailable, WeChatVirtualPay, compact
@@ -29,7 +29,7 @@ class LoginRequest(BaseModel):
 class OrderRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     requestId: str = Field(pattern=r"^[A-Za-z0-9_-]{8,64}$")
-    productId: str = Field(pattern=r"^room_capacity_10$")
+    productId: Literal["room_capacity_10", "room_member_week", "room_member_year", "room_member_lifetime"]
     platform: str = Field(default="unknown", pattern=r"^(ios|android|unknown)$")
 
 
@@ -111,15 +111,16 @@ def create_app(settings=None, *, provider=None, store=None, reconcile_interval=6
 
     def capacity_policy(request):
         if request.headers.get("x-rent-room-capacity-version") in ("2", "3"):
-            return {"capacity": {"version": 2, "freeLimit": settings.free_capacity}}
+            return {"capacity": {"version": 2, "freeLimit": FREE_CREDITS if ledger.membership_enabled() else settings.free_capacity}}
         return {}
 
     def entitlement(account, request):
         packs = ledger.packs(account)
         # Legacy clients validate the historical two-free-slot response strictly.
         version = request.headers.get("x-rent-room-capacity-version")
-        free = settings.free_capacity if version in ("2", "3") else (1 if version == "1" else 2)
-        return {"packs": packs, "limit": free + 10 * packs, **capacity_policy(request),
+        policy = capacity_policy(request)
+        free = policy["capacity"]["freeLimit"] if policy else (1 if version == "1" else 2)
+        return {"packs": packs, "limit": free + 10 * packs, **policy,
                 **({"credits": wallets.snapshot(account)} if version == "3" else {})}
 
     install_payment_diagnostics(app, ledger, current_session)
@@ -152,7 +153,10 @@ def create_app(settings=None, *, provider=None, store=None, reconcile_interval=6
         # Status 3 is already paid and delivering, not an unconfirmed payment.
         if status in (2, 3, 4):
             try:
-                ledger.apply(order["id"], "paid", result["wx_order_id"])
+                paid_at = result.get("paid_time") if order["entitlement_kind"] == "membership" else None
+                ledger.apply(order["id"], "paid", result["wx_order_id"], paid_at=paid_at)
+            except ValueError as error:
+                raise WeChatUnavailable("微信订单付款时间无效，请稍后重试") from error
             except sqlite3.IntegrityError as error:
                 raise WeChatUnavailable("该支付订单已关联其他记录，请联系支持") from error
             if status in (2, 3) and acknowledge_delivery:
@@ -212,6 +216,18 @@ def create_app(settings=None, *, provider=None, store=None, reconcile_interval=6
 
     @app.get("/api/rent-room/catalog")
     async def catalog(request: Request):
+        if ledger.membership_enabled():
+            compatible = request.headers.get("x-rent-room-capacity-version") == "3"
+            prices = {}
+            if compatible and settings.membership_enabled and settings.payment_ready:
+                with suppress(WeChatUnavailable):
+                    prices = await wechat.membership_prices()
+            plans = [{"id": key, **value, "price": prices[key]} for key, value in MEMBERSHIPS.items()
+                     if valid_price(prices.get(key))]
+            available = bool(plans)
+            return {"available": available, "iosAvailable": available and settings.ios_payments_enabled,
+                    "plans": plans, **capacity_policy(request),
+                    **({"paymentDiagnostics": 1, "creditVersion": 1} if compatible else {})}
         return {"available": settings.payment_ready, "iosAvailable": settings.payment_ready and settings.ios_payments_enabled,
                 "product": PRODUCT, **capacity_policy(request),
                 **({"paymentDiagnostics": 1} if request.headers.get("x-rent-room-capacity-version") == "3" else {}),
@@ -275,11 +291,20 @@ def create_app(settings=None, *, provider=None, store=None, reconcile_interval=6
         async with account_locks[session["account"]]:
             try:
                 kind = "credits" if request.headers.get("x-rent-room-capacity-version") == "3" else "capacity"
+                membership = body.productId in MEMBERSHIPS
+                if membership != ledger.membership_enabled() or (membership and (kind != "credits" or not settings.membership_enabled)):
+                    raise HTTPException(409, detail={"message": "商品已更新，请更新小程序后重试"})
                 if kind == "credits" and not wallets.snapshot(session["account"])["migrated"]:
                     raise HTTPException(409, detail={"message": "请先确认原有房源点数"})
-                order = ledger.create_order(session, body.requestId, kind=kind)
+                price = None
+                if membership:
+                    price = (await wechat.membership_prices(checkout=True)).get(body.productId)
+                    if not valid_price(price):
+                        raise unavailable("会员价格暂不可用，请刷新后重试")
+                order = ledger.create_order(session, body.requestId, kind="membership" if membership else kind,
+                                            product_id=body.productId, membership_price=price)
             except ValueError as error:
-                raise HTTPException(429, detail={"message": str(error)}) from error
+                raise HTTPException(429 if "频繁" in str(error) else 409, detail={"message": str(error)}) from error
             payment_log("checkout", order, platform=body.platform, state=order["state"])
             response = {"orderId": order["id"], "status": order["state"], **entitlement(session["account"], request)}
             if order["state"] == "unpaid":
