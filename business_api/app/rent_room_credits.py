@@ -122,6 +122,8 @@ class CreditWallets:
                     raise ValueError("操作过于频繁，请稍后重试")
             if action == "reserve" and state is None:
                 if not balance.get("unlimited") and not balance["remaining"]:
+                    if self.ledger.membership_enabled():
+                        raise ValueError("房源点数不足，请先开通会员")
                     raise ValueError("房源点数不足，请先购买房源点数")
                 state = "reserved"
             elif action == "commit":

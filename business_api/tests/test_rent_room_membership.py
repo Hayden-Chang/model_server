@@ -95,7 +95,9 @@ def test_expiry_without_any_usage_retires_unused_grant_and_allows_repurchase(sal
     account = ledger.by_id(order["orderId"])["account"]
     with monkeypatch.context() as clock:
         clock.setattr(time, "time", lambda: paid_at + 7 * 86400)
-        assert operation(client, headers, "reserve").status_code == 409
+        denied = operation(client, headers, "reserve")
+        assert denied.status_code == 409
+        assert denied.json()["detail"] == {"code": "HOUSE_CAPACITY", "message": "房源点数不足，请先开通会员"}
         expired = migration(client, headers, 0).json()["credits"]
         assert expired == {"version": 1, "migrated": True, "remaining": 0, "freeRemaining": 0,
                            "membership": {"plan": "expired"}, "unlimited": False}
