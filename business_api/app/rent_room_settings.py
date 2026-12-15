@@ -16,6 +16,7 @@ class RentRoomSettings(BaseSettings):
     ios_payments_enabled: bool = False
     membership_enabled: bool = False
     membership_catalog_path: str = ""
+    membership_preview_path: str = ""
     free_capacity: int = Field(default=1, ge=0, le=9007199254740991)
     db_path: str = ":memory:"
     ios_bundle_id: str = ""

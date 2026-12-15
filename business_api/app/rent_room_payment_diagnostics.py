@@ -70,3 +70,5 @@ def install_payment_diagnostics(app, ledger, current_session):
             payment_log("client_report", order, clientEvent=body.eventId,
                         clientStage=data["stage"], **{k: v for k, v in data.items() if k != "stage"})
         return {"receipt": body.eventId}
+
+    return report

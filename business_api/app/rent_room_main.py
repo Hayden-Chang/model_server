@@ -13,6 +13,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .rent_room_payment_diagnostics import install_payment_diagnostics, payment_log, safe_text
+from .rent_room_preview import preview_for
 from .rent_room_settings import RentRoomSettings
 from .rent_room_apple_auth import install_apple_auth
 from .rent_room_product import FREE_CREDITS, MEMBERSHIPS, PRODUCT, valid_price
@@ -96,10 +97,16 @@ def create_app(settings=None, *, provider=None, store=None, reconcile_interval=6
         return Response(compact({"detail": {"code": "WECHAT_UNAVAILABLE", "message": str(error)}}),
                         status_code=503, media_type="application/json")
 
-    async def current_session(authorization: str | None = Header(default=None)):
+    async def current_session(request: Request, authorization: str | None = Header(default=None)):
         if not settings.token_secret:
             raise unavailable()
+        preview = preview_for(request, settings, ledger)
         session = ledger.session(authorization[7:]) if authorization and authorization.startswith("Bearer ") else None
+        if preview and session:
+            if session["provider"] != "wechat-preview:" + preview.channel:
+                raise HTTPException(401)
+            preview.require_account(session["account"])
+            session = {**session, "provider": "wechat"}
         if not session or session["provider"] not in ("wechat", "apple"):
             raise HTTPException(401, detail={"code": "RENT_ROOM_UNAUTHORIZED", "message": "请重新登录后重试"})
         try:
@@ -123,7 +130,7 @@ def create_app(settings=None, *, provider=None, store=None, reconcile_interval=6
         return {"packs": packs, "limit": free + 10 * packs, **policy,
                 **({"credits": wallets.snapshot(account)} if version == "3" else {})}
 
-    install_payment_diagnostics(app, ledger, current_session)
+    report = install_payment_diagnostics(app, ledger, current_session)
     wallets = install_credit_routes(app, ledger, current_session, settings)
     apple_identity = install_apple_auth(app, settings, ledger, current_session, entitlement, apple=apple)
 
@@ -216,10 +223,11 @@ def create_app(settings=None, *, provider=None, store=None, reconcile_interval=6
 
     @app.get("/api/rent-room/catalog")
     async def catalog(request: Request):
-        if ledger.membership_enabled():
+        preview = preview_for(request, settings, ledger)
+        if preview or ledger.membership_enabled():
             compatible = request.headers.get("x-rent-room-capacity-version") == "3"
             prices = {}
-            if compatible and settings.membership_enabled and settings.payment_ready:
+            if compatible and (settings.membership_enabled or preview and preview.account) and settings.payment_ready:
                 with suppress(WeChatUnavailable):
                     prices = await wechat.membership_prices()
             plans = [{"id": key, **value, "price": prices[key]} for key, value in MEMBERSHIPS.items()
@@ -255,6 +263,7 @@ def create_app(settings=None, *, provider=None, store=None, reconcile_interval=6
 
     @app.post("/api/rent-room/session")
     async def login(body: LoginRequest, request: Request):
+        preview = preview_for(request, settings, ledger)
         if not settings.login_ready:
             raise unavailable()
         now = time.monotonic()
@@ -271,9 +280,14 @@ def create_app(settings=None, *, provider=None, store=None, reconcile_interval=6
         attempts.append(now)
         result = await wechat.login(body.code)
         account = hashlib.sha256((settings.app_id + ":" + result["openid"]).encode()).hexdigest()
-        if settings.payment_configured:
+        if preview:
+            preview = preview_for(request, settings, ledger)
+            if preview.account:
+                preview.require_account(account)
+        elif settings.payment_configured:
             await reconcile_due(account)
-        token = ledger.create_session(account, result["openid"], cipher.encrypt(result["session_key"].encode()).decode())
+        token = ledger.create_session(account, result["openid"], cipher.encrypt(result["session_key"].encode()).decode(),
+                                      preview_channel=preview.channel if preview else None)
         return {"account": account, "token": token, **entitlement(account, request)}
 
     @app.get("/api/rent-room/entitlements")
@@ -292,7 +306,12 @@ def create_app(settings=None, *, provider=None, store=None, reconcile_interval=6
             try:
                 kind = "credits" if request.headers.get("x-rent-room-capacity-version") == "3" else "capacity"
                 membership = body.productId in MEMBERSHIPS
-                if membership != ledger.membership_enabled() or (membership and (kind != "credits" or not settings.membership_enabled)):
+                preview = preview_for(request, settings, ledger)
+                if preview:
+                    preview.require_account(session["account"])
+                    if body.productId != "room_member_week" or body.platform == "unknown":
+                        raise HTTPException(403, detail={"message": "本次测试仅开放手机周会员"})
+                elif membership != ledger.membership_enabled() or (membership and (kind != "credits" or not settings.membership_enabled)):
                     raise HTTPException(409, detail={"message": "商品已更新，请更新小程序后重试"})
                 if kind == "credits" and not wallets.snapshot(session["account"])["migrated"]:
                     raise HTTPException(409, detail={"message": "请先确认原有房源点数"})
@@ -301,8 +320,15 @@ def create_app(settings=None, *, provider=None, store=None, reconcile_interval=6
                     price = (await wechat.membership_prices(checkout=True)).get(body.productId)
                     if not valid_price(price):
                         raise unavailable("会员价格暂不可用，请刷新后重试")
+                    if preview:
+                        # Recheck expiry, revocation and the operator's cap after network I/O.
+                        current = preview_for(request, settings, ledger)
+                        current.require_account(session["account"])
+                        if price != current.expected_fen or current != preview:
+                            raise unavailable("测试价格已更新，请先重新确认")
                 order = ledger.create_order(session, body.requestId, kind="membership" if membership else kind,
-                                            product_id=body.productId, membership_price=price)
+                                            product_id=body.productId, membership_price=price,
+                                            preview_start=preview.starts if preview else None)
             except ValueError as error:
                 raise HTTPException(429 if "频繁" in str(error) else 409, detail={"message": str(error)}) from error
             payment_log("checkout", order, platform=body.platform, state=order["state"])
@@ -387,6 +413,17 @@ def create_app(settings=None, *, provider=None, store=None, reconcile_interval=6
             return reply
         xml = "<xml>" + "".join(f"<{key}>{value}</{key}>" for key, value in reply.items()) + "</xml>"
         return Response(xml, media_type="application/xml")
+
+    if settings.membership_preview_path and not settings.membership_enabled:
+        # No migration, spending, Apple endpoints or webhook aliases on this build.
+        prefix = "/api/rent-room/preview/{channel}"
+        for method, path, handler in (
+            ("GET", "/catalog", catalog), ("POST", "/session", login),
+            ("GET", "/entitlements", entitlements), ("POST", "/orders", create_order),
+            ("GET", "/orders/request/{request_id}", order_status),
+            ("POST", "/orders/request/{request_id}/diagnostics", report),
+        ):
+            app.add_api_route(prefix + path, handler, methods=[method], include_in_schema=False)
 
     return app
 
