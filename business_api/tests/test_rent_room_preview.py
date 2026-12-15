@@ -102,7 +102,7 @@ def test_platform_quote_rechecked_and_operator_can_revoke_during_lookup(trial):
     assert ledger.db.execute("SELECT count(*) FROM rr_orders").fetchone()[0] == 1
 
 
-def test_verified_week_survives_closing_preview_and_normal_rollout_honors_legacy(trial):
+def test_verified_week_survives_closing_preview_and_rollout_without_free_lifetime(trial):
     client, ledger, provider, path, normal = trial
     tester, account = sign_in(client)
     configure(path, account, expected_fen=680)
@@ -127,7 +127,8 @@ def test_verified_week_survives_closing_preview_and_normal_rollout_honors_legacy
     assert order(client, tester).status_code == 404
     assert client.get(BASE + "/entitlements", headers=normal).json()["credits"] == credits
     ledger.enable_memberships()
-    assert ledger.membership(account) == {"plan": "lifetime", "legacy": True}
+    assert ledger.membership(account) == credits["membership"]
+    assert ledger.membership(account)["plan"] == "week"
 
 
 def test_preview_disabled_invalid_expired_wrong_channel_or_global_activation(trial):
