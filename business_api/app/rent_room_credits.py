@@ -50,16 +50,23 @@ class CreditWallets:
                     account TEXT NOT NULL, request_id TEXT NOT NULL,
                     PRIMARY KEY(account,request_id)
                 );
+                CREATE TABLE IF NOT EXISTS rr_paid_only_operations (
+                    account TEXT NOT NULL, request_id TEXT NOT NULL,
+                    PRIMARY KEY(account,request_id)
+                );
             """)
 
-    def _spent(self, account, *, include_reserved=True):
-        # Unlimited creations must never eat into the old pack after expiry/refund.
+    def _usage(self, account):
+        # Keep using the preview table so earlier unlimited operations stay exempt.
+        # After expiry a reservation must cost a paid credit even when the buyer
+        # subscribed before spending the two initial free credits.
         return self.ledger.db.execute("""
-            SELECT count(*) FROM rr_credit_operations o
-            WHERE o.account=? AND (o.state='committed' OR (? AND o.state='reserved'))
+            SELECT count(*), count(p.request_id) FROM rr_credit_operations o
+            LEFT JOIN rr_paid_only_operations p USING(account,request_id)
+            WHERE o.account=? AND o.state IN ('reserved','committed')
               AND NOT EXISTS (SELECT 1 FROM rr_preview_unlimited_operations u
                               WHERE u.account=o.account AND u.request_id=o.request_id)
-        """, (account, include_reserved)).fetchone()[0]
+        """, (account,)).fetchone()
 
     def _snapshot(self, account):
         db = self.ledger.db
@@ -70,17 +77,22 @@ class CreditWallets:
         # A verified week remains usable after the checkout window closes.
         # Until rollout, expiry/refund restores the pre-existing pack balance.
         membership = self.ledger.membership(account)
-        if membership["plan"] != "free" and (membership_mode or membership["plan"] != "expired"):
-            return {"version": 1, "migrated": True, "membership": membership,
-                    "freeRemaining": 0, "remaining": 0, "unlimited": membership["plan"] != "expired"}
-        # Each verified order is counted once, including old orders paid after
-        # migration. Refunds remove their grant without deleting housing data.
-        paid = 0 if membership_mode else db.execute("SELECT coalesce(sum(pack_size),0) FROM rr_orders WHERE account=? AND state='paid'", (account,)).fetchone()[0]
-        spent = self._spent(account)
+        paid = db.execute("""
+            SELECT coalesce(sum(pack_size),0) FROM rr_orders WHERE account=? AND state='paid'
+              AND entitlement_kind IN ('capacity','credits') AND coalesce(wx_id,'')!=''
+        """, (account,)).fetchone()[0]
+        spent, paid_only = self._usage(account)
         guest_used = db.execute("SELECT coalesce(sum(debited),0) FROM rr_guest_credit_claims WHERE account=?", (account,)).fetchone()[0]
-        return {"version": 1, "migrated": True,
-                "freeRemaining": max(0, wallet["free_grant"] - wallet["legacy_used"] - spent - guest_used),
-                "remaining": max(0, wallet["free_grant"] + paid - wallet["legacy_used"] - spent - guest_used)}
+        net_free = wallet["free_grant"] - wallet["legacy_used"] - (spent - paid_only) - guest_used
+        paid_left = max(0, paid - paid_only + min(0, net_free))
+        result = {"version": 1, "migrated": True}
+        if paid:
+            result["paidRemaining"] = paid_left
+        if membership["plan"] != "free" and (membership_mode or membership["plan"] != "expired"):
+            unlimited = membership["plan"] != "expired"
+            return {**result, "membership": membership, "unlimited": unlimited,
+                    "freeRemaining": 0, "remaining": 0 if unlimited else paid_left}
+        return {**result, "freeRemaining": max(0, net_free), "remaining": max(0, net_free) + paid_left}
 
     def snapshot(self, account):
         with self.ledger.lock, self.ledger.db:
@@ -112,9 +124,7 @@ class CreditWallets:
                 # free credits that should have been consumed by the guest.
                 if db.execute("SELECT 1 FROM rr_credit_operations WHERE account=? AND state='reserved'", (account,)).fetchone():
                     raise ValueError("请先确认尚未完成的新建结果，再重试登录")
-                spent = self._spent(account, include_reserved=False)
-                guest_used = db.execute("SELECT coalesce(sum(debited),0) FROM rr_guest_credit_claims WHERE account=?", (account,)).fetchone()[0]
-                free_remaining = max(0, wallet["free_grant"] - wallet["legacy_used"] - spent - guest_used)
+                free_remaining = self._snapshot(account)["freeRemaining"]
                 debit += min(free_spent - previous, free_remaining)
             inherited = max(previous, free_spent)
             db.execute("INSERT INTO rr_guest_credit_claims VALUES (?,?,?,?) ON CONFLICT(guest_id) DO UPDATE SET free_spent=excluded.free_spent, debited=excluded.debited",
@@ -140,8 +150,10 @@ class CreditWallets:
                         raise ValueError("房源点数不足，请先开通会员")
                     raise ValueError("房源点数不足，请先购买房源点数")
                 state = "reserved"
-                if balance.get("unlimited") and not self.ledger.membership_enabled():
+                if balance.get("unlimited"):
                     db.execute("INSERT INTO rr_preview_unlimited_operations VALUES (?,?)", (account, request_id))
+                elif balance.get("membership", {}).get("plan") == "expired":
+                    db.execute("INSERT INTO rr_paid_only_operations VALUES (?,?)", (account, request_id))
             elif action == "commit":
                 if state not in ("reserved", "committed"):
                     raise ValueError("创建记录尚未确认，请重试")
@@ -161,7 +173,7 @@ class CreditWallets:
 
 def install_credit_routes(app, ledger, current_session, settings):
     wallets = CreditWallets(ledger)
-    if settings.membership_enabled:
+    if settings.membership_enabled or ledger.membership_enabled():
         ledger.enable_memberships()
 
     def require_version(request, session):

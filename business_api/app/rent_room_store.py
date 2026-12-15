@@ -119,35 +119,39 @@ class RentRoomStore:
 
     def membership_enabled(self):
         with self.lock:
-            return bool(self.db.execute("SELECT 1 FROM sqlite_master WHERE type='view' AND name='rr_lifetime_whitelist'").fetchone())
+            # Previous releases used the presence of a view as the rollout marker.
+            return bool(self.db.execute("""
+                SELECT 1 FROM sqlite_master WHERE (type='table' AND name='rr_membership_rollout')
+                   OR (type='view' AND name='rr_lifetime_whitelist')
+            """).fetchone())
 
     def enable_memberships(self):
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            if self.membership_enabled():
+            if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rr_membership_rollout'").fetchone():
                 return
+            self.db.execute("CREATE TABLE rr_membership_rollout (activated_at INTEGER NOT NULL)")
+            self.db.execute("INSERT INTO rr_membership_rollout VALUES (?)", (int(time.time()),))
+            self.db.execute("DROP VIEW IF EXISTS rr_lifetime_whitelist")
+            # Preserve the original grant for previously paid wallets: increasing
+            # it retroactively would turn spent paid credits back into free ones.
             self.db.execute("""
-                CREATE VIEW rr_lifetime_whitelist AS
-                SELECT DISTINCT account FROM rr_orders
-                WHERE state='paid' AND coalesce(wx_id,'')!=''
-                  AND entitlement_kind IN ('capacity','credits')
-                  AND product_id IN ('house-capacity-10','room_capacity_10')
-            """)
-            self.db.execute("UPDATE rr_credit_wallets SET free_grant=? WHERE free_grant<?", (FREE_CREDITS, FREE_CREDITS))
+                UPDATE rr_credit_wallets SET free_grant=? WHERE free_grant<? AND NOT EXISTS (
+                    SELECT 1 FROM rr_orders o WHERE o.account=rr_credit_wallets.account
+                      AND o.entitlement_kind IN ('capacity','credits') AND o.state='paid')
+            """, (FREE_CREDITS, FREE_CREDITS))
 
     def membership(self, account):
         with self.lock:
-            if self.membership_enabled() and self.db.execute(
-                    "SELECT 1 FROM rr_lifetime_whitelist WHERE account=?", (account,)).fetchone():
-                return {"plan": "lifetime", "legacy": True}
             orders = self.db.execute("""
                 SELECT product_id, paid_at, state FROM rr_orders
                 WHERE account=? AND entitlement_kind='membership' AND state IN ('paid','refunded')
-                  AND coalesce(wx_id,'')!='' ORDER BY paid_at,id
+                  AND coalesce(wx_id,'')!='' ORDER BY paid_at,created,rowid
             """, (account,)).fetchall()
             if not orders:
                 return {"plan": "free"}
             expires = 0
+            now, current = time.time(), None
             for order in orders:
                 if order["state"] != "paid":
                     continue
@@ -155,10 +159,11 @@ class RentRoomStore:
                 if product["plan"] == "lifetime":
                     return {"plan": "lifetime", "legacy": False}
                 expires = max(expires, order["paid_at"]) + product["days"] * 86400
-                plan = product["plan"]
-            if expires <= time.time():
+                if current is None and expires > now:
+                    current = product["plan"]
+            if current is None:
                 return {"plan": "expired"}
-            return {"plan": plan, "expiresAt": expires}
+            return {"plan": current, "expiresAt": expires}
 
     def order(self, account, request_id):
         with self.lock:
@@ -192,18 +197,16 @@ class RentRoomStore:
                 if (kind != "membership" or product_id != "room_member_week" or self.membership_enabled()
                         or other or (existing and existing["created"] < preview_start)):
                     raise ValueError("本次测试已下单，请先确认支付结果")
-                if existing and existing["state"] == "unpaid" and self.membership(session["account"])["plan"] != "free":
-                    raise ValueError("会员状态已更新，请先确认支付结果")
+            if kind == "membership" and (not existing or existing["state"] == "unpaid"):
+                if self.membership(session["account"])["plan"] == "lifetime":
+                    raise ValueError("已永久买断，请勿重复购买")
             if existing:
                 if existing["product_id"] != product_id:
                     raise ValueError("该订单对应其他商品，请刷新后重试")
                 if kind == "membership" and existing["state"] == "unpaid" and existing["price"] != price:
                     raise ValueError("会员价格已更新，请确认后重新购买")
                 return existing
-            if kind == "membership":
-                if self.membership(session["account"])["plan"] not in ("free", "expired"):
-                    raise ValueError("会员已开通，请刷新会员状态")
-            elif self.membership_enabled():
+            if kind != "membership" and self.membership_enabled():
                 raise ValueError("旧点数包已下架，请更新小程序")
             recent = self.db.execute("SELECT count(*) FROM rr_orders WHERE account=? AND created>?", (
                 session["account"], int(time.time()) - 300)).fetchone()[0]

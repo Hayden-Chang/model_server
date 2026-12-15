@@ -23,9 +23,11 @@
 
 ### 历史权益与接口
 
-首次启用在事务中建立 `rr_lifetime_whitelist`，以数据库视图作为永久白名单：同账号的历史容量包、点数包只要有一笔经微信核实且未全额退款的付款就生效，不依赖剩余点数。旧版未结清单后续查单确认也纳入，全额退款后重新计算。新单不再签发旧低价商品，保留所有原订单。切换后把该开关关掉只暂停新销售，不能恢复低价下单；不得回滚到不识别会员订单的旧服务。
+首次启用在事务中创建 `rr_membership_rollout` 记录切换时间。若旧服务已创建 `rr_lifetime_whitelist` 视图，升级时用切换记录替换该视图，不修改原订单。旧容量包和点数包只提供剩余付费点数，迟到的确认和退款按原订单计入。真正付款购买 `room_member_lifetime` 才有永久权益。首次切换后关闭开关只暂停新销售，禁止继续签发旧低价商品或回滚到不识别会员的服务。
 
-v3 目录改为 `plans`。首次免费共 2 点，保留已用点数。会员钱包返回 `credits.membership.plan`（week、year、lifetime 或 expired）、`credits.unlimited` 和限期会员的 `expiresAt`（Unix 秒）。会员的 `remaining` 与 `freeRemaining` 均为 0，不以极大数模拟无限。服务端每次预留时按微信 `paid_time` 计算有效期，重复通知不顺延；到期后不能再新增，不返还未用点数，已保存的房源不删除。下文为切换前的兼容协议。
+v3 目录返回 `plans`。新账号免费 2 点，保留旧包账号的原始赠点与消费记录。周、年可以续购或买断。按微信 `paid_time` 排序，每笔限时购买从付款时刻和原到期时间中较晚者顺延。重复通知不延长，退款后重算。`credits.membership.plan` 为当前有效档位（week、year、lifetime 或 expired），限时会员的 `expiresAt` 为包含续购的最终到期时间（Unix 秒）。
+
+会员有效时 `unlimited` 为真，`freeRemaining` 与 `remaining` 均为 0，新增房源不扣点。旧包余额通过 `paidRemaining` 返回，无旧包时缺省为 0。到期后 `freeRemaining` 为 0，`remaining` 等于剩余付费点数。预留一套房源扣 1 点，取消恢复，确认不重复扣除。已有房源照常查看和编辑。下文为切换前的兼容协议。
 
 `rent-room-api` 是同一服务器上的独立 FastAPI 进程，入口 `app.rent_room_main:app`。Caddy 将 `/api/rent-room/*` 优先路由至该进程，既有 TimeFragment、TestFlight、模型 API 和账本不变。服务不依赖模型或 Supabase，也不保存房源、答案或媒体。
 
