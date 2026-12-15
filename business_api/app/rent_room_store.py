@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import secrets
 import sqlite3
 import threading
@@ -18,6 +19,7 @@ class RentRoomStore:
             file.touch(mode=0o600, exist_ok=True)
             file.chmod(0o600)
         self.lock = threading.RLock()
+        self.mail = None
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA busy_timeout=5000")
@@ -65,6 +67,14 @@ class RentRoomStore:
     def close(self):
         self.db.close()
 
+    def _queue_mail(self, kind, key, source, created, *, body=None):
+        # Only local inserts in the existing write transaction. Mail is optional.
+        if self.mail is not None:
+            try:
+                self.mail.enqueue(kind, key, source, created, body=body)
+            except Exception:
+                logging.getLogger(__name__).warning("Could not queue rent-room email")
+
     def prune_payment_events(self):
         with self.lock, self.db:
             self.db.execute("DELETE FROM rr_payment_events WHERE created<?", (int(time.time()) - 30 * 86400,))
@@ -87,7 +97,9 @@ class RentRoomStore:
             if existing and existing["body"] != body:
                 raise ValueError("Feedback idempotency conflict")
             if not existing:
-                self.db.execute("INSERT INTO rr_feedback VALUES (?,?,?)", (request_id, body, int(time.time())))
+                created = int(time.time())
+                self.db.execute("INSERT INTO rr_feedback VALUES (?,?,?)", (request_id, body, created))
+                self._queue_mail("feedback", request_id, request_id, created, body=body)
         return request_id
 
     def create_session(self, account, openid, encrypted_key, *, provider="wechat", preview_channel=None):
@@ -212,9 +224,11 @@ class RentRoomStore:
                 session["account"], int(time.time()) - 300)).fetchone()[0]
             if recent >= 10:
                 raise ValueError("下单过于频繁，请稍后重试")
+            order_id, created = secrets.token_hex(16), int(time.time())
             self.db.execute("INSERT INTO rr_orders(id,account,openid,request_id,created,product_id,price,pack_size,entitlement_kind) VALUES (?,?,?,?,?,?,?,?,?)", (
-                secrets.token_hex(16), session["account"], session["openid"], request_id, int(time.time()),
+                order_id, session["account"], session["openid"], request_id, created,
                 product_id, price, size, kind))
+            self._queue_mail("unpaid", session["account"], order_id, created)
             return self.order(session["account"], request_id)
 
     def orders(self, account=None, *, limit=10):
@@ -244,6 +258,8 @@ class RentRoomStore:
                     raise ValueError("Verified payment time cannot change")
             self.db.execute("UPDATE rr_orders SET state=?, wx_id=coalesce(?,wx_id), paid_at=coalesce(paid_at,?), last_checked=? WHERE id=?",
                             (state, wx_id, paid_at, int(time.time()), order_id))
+            if state == "paid" and row["state"] != "paid" and wx_id:
+                self._queue_mail("paid", row["account"], order_id, int(time.time()))
 
     def refund(self, order_id, event):
         """Accept only authenticated final notifications, never a client claim."""

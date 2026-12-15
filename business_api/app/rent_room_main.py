@@ -13,6 +13,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .rent_room_payment_diagnostics import install_payment_diagnostics, payment_log, safe_text
+from .rent_room_mail import MailOutbox
 from .rent_room_preview import preview_for
 from .rent_room_settings import RentRoomSettings
 from .rent_room_apple_auth import install_apple_auth
@@ -64,13 +65,24 @@ def create_app(settings=None, *, provider=None, store=None, reconcile_interval=6
     @asynccontextmanager
     async def lifespan(_):
         worker = asyncio.create_task(reconcile_loop()) if settings.payment_configured else None
+        mail_worker = None
+        stop_mail = asyncio.Event()
+        if settings.smtp_auth_code:
+            try:
+                ledger.mail = MailOutbox(ledger)
+                mail_worker = asyncio.create_task(ledger.mail.run(settings, wechat, stop_mail))
+            except Exception:
+                logging.getLogger(__name__).warning("Rent-room email startup failed")
         try:
             yield
         finally:
+            stop_mail.set()
             if worker:
                 worker.cancel()
                 with suppress(asyncio.CancelledError):
                     await worker
+            if mail_worker:
+                await mail_worker
             await apple_identity.close()
             await wechat.close()
             ledger.close()

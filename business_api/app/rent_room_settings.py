@@ -12,6 +12,7 @@ class RentRoomSettings(BaseSettings):
     token_secret: SecretStr | None = Field(default=None, min_length=32)
     push_token: SecretStr | None = Field(default=None, min_length=8)
     push_aes_key: SecretStr | None = Field(default=None, min_length=43, max_length=43)
+    smtp_auth_code: SecretStr | None = None
     payments_enabled: bool = False
     ios_payments_enabled: bool = False
     membership_enabled: bool = False
@@ -22,7 +23,7 @@ class RentRoomSettings(BaseSettings):
     ios_bundle_id: str = ""
     apple_login_enabled: bool = False
 
-    @field_validator("app_secret", "app_key", "token_secret", "push_token", "push_aes_key", mode="before")
+    @field_validator("app_secret", "app_key", "token_secret", "push_token", "push_aes_key", "smtp_auth_code", mode="before")
     @classmethod
     def empty_secrets_are_disabled(cls, value):
         return None if value == "" else value
