@@ -90,9 +90,13 @@ class RentRoomStore:
                 self.db.execute("INSERT INTO rr_feedback VALUES (?,?,?)", (request_id, body, int(time.time())))
         return request_id
 
-    def create_session(self, account, openid, encrypted_key, *, provider="wechat"):
+    def create_session(self, account, openid, encrypted_key, *, provider="wechat", preview_channel=None):
         if provider not in ("wechat", "apple"):
             raise ValueError("Unsupported session provider")
+        if preview_channel:
+            if provider != "wechat":
+                raise ValueError("Only WeChat sessions can use the preview")
+            provider = "wechat-preview:" + preview_channel
         token = secrets.token_urlsafe(32)
         token_hash = hashlib.sha256(token.encode()).hexdigest()
         with self.lock, self.db:
@@ -133,7 +137,8 @@ class RentRoomStore:
 
     def membership(self, account):
         with self.lock:
-            if self.db.execute("SELECT 1 FROM rr_lifetime_whitelist WHERE account=?", (account,)).fetchone():
+            if self.membership_enabled() and self.db.execute(
+                    "SELECT 1 FROM rr_lifetime_whitelist WHERE account=?", (account,)).fetchone():
                 return {"plan": "lifetime", "legacy": True}
             orders = self.db.execute("""
                 SELECT product_id, paid_at, state FROM rr_orders
@@ -163,7 +168,8 @@ class RentRoomStore:
         with self.lock:
             return self.db.execute("SELECT * FROM rr_orders WHERE id=?", (order_id,)).fetchone()
 
-    def create_order(self, session, request_id, *, kind="capacity", product_id=PRODUCT["id"], membership_price=None):
+    def create_order(self, session, request_id, *, kind="capacity", product_id=PRODUCT["id"],
+                     membership_price=None, preview_start=None):
         if kind == "membership" and product_id in MEMBERSHIPS:
             if not valid_price(membership_price):
                 raise ValueError("会员价格暂不可用")
@@ -175,6 +181,19 @@ class RentRoomStore:
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             existing = self.order(session["account"], request_id)
+            if kind == "membership" and preview_start is None and not self.membership_enabled():
+                raise ValueError("会员尚未开放")
+            if preview_start is not None:
+                # One checkout per approved window, even across concurrent workers.
+                other = self.db.execute("""
+                    SELECT 1 FROM rr_orders WHERE account=? AND entitlement_kind='membership'
+                      AND created>=? AND request_id!=?
+                """, (session["account"], preview_start, request_id)).fetchone()
+                if (kind != "membership" or product_id != "room_member_week" or self.membership_enabled()
+                        or other or (existing and existing["created"] < preview_start)):
+                    raise ValueError("本次测试已下单，请先确认支付结果")
+                if existing and existing["state"] == "unpaid" and self.membership(session["account"])["plan"] != "free":
+                    raise ValueError("会员状态已更新，请先确认支付结果")
             if existing:
                 if existing["product_id"] != product_id:
                     raise ValueError("该订单对应其他商品，请刷新后重试")

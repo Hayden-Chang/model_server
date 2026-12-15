@@ -46,7 +46,20 @@ class CreditWallets:
                     state TEXT NOT NULL CHECK(state IN ('reserved','committed','cancelled')),
                     created INTEGER NOT NULL, PRIMARY KEY(account,request_id)
                 );
+                CREATE TABLE IF NOT EXISTS rr_preview_unlimited_operations (
+                    account TEXT NOT NULL, request_id TEXT NOT NULL,
+                    PRIMARY KEY(account,request_id)
+                );
             """)
+
+    def _spent(self, account, *, include_reserved=True):
+        # Unlimited creations must never eat into the old pack after expiry/refund.
+        return self.ledger.db.execute("""
+            SELECT count(*) FROM rr_credit_operations o
+            WHERE o.account=? AND (o.state='committed' OR (? AND o.state='reserved'))
+              AND NOT EXISTS (SELECT 1 FROM rr_preview_unlimited_operations u
+                              WHERE u.account=o.account AND u.request_id=o.request_id)
+        """, (account, include_reserved)).fetchone()[0]
 
     def _snapshot(self, account):
         db = self.ledger.db
@@ -54,15 +67,16 @@ class CreditWallets:
         if not wallet:
             return {"version": 1, "migrated": False}
         membership_mode = self.ledger.membership_enabled()
-        if membership_mode:
-            membership = self.ledger.membership(account)
-            if membership["plan"] != "free":
-                return {"version": 1, "migrated": True, "membership": membership,
-                        "freeRemaining": 0, "remaining": 0, "unlimited": membership["plan"] != "expired"}
+        # A verified week remains usable after the checkout window closes.
+        # Until rollout, expiry/refund restores the pre-existing pack balance.
+        membership = self.ledger.membership(account)
+        if membership["plan"] != "free" and (membership_mode or membership["plan"] != "expired"):
+            return {"version": 1, "migrated": True, "membership": membership,
+                    "freeRemaining": 0, "remaining": 0, "unlimited": membership["plan"] != "expired"}
         # Each verified order is counted once, including old orders paid after
         # migration. Refunds remove their grant without deleting housing data.
         paid = 0 if membership_mode else db.execute("SELECT coalesce(sum(pack_size),0) FROM rr_orders WHERE account=? AND state='paid'", (account,)).fetchone()[0]
-        spent = db.execute("SELECT count(*) FROM rr_credit_operations WHERE account=? AND state IN ('reserved','committed')", (account,)).fetchone()[0]
+        spent = self._spent(account)
         guest_used = db.execute("SELECT coalesce(sum(debited),0) FROM rr_guest_credit_claims WHERE account=?", (account,)).fetchone()[0]
         return {"version": 1, "migrated": True,
                 "freeRemaining": max(0, wallet["free_grant"] - wallet["legacy_used"] - spent - guest_used),
@@ -98,7 +112,7 @@ class CreditWallets:
                 # free credits that should have been consumed by the guest.
                 if db.execute("SELECT 1 FROM rr_credit_operations WHERE account=? AND state='reserved'", (account,)).fetchone():
                     raise ValueError("请先确认尚未完成的新建结果，再重试登录")
-                spent = db.execute("SELECT count(*) FROM rr_credit_operations WHERE account=? AND state='committed'", (account,)).fetchone()[0]
+                spent = self._spent(account, include_reserved=False)
                 guest_used = db.execute("SELECT coalesce(sum(debited),0) FROM rr_guest_credit_claims WHERE account=?", (account,)).fetchone()[0]
                 free_remaining = max(0, wallet["free_grant"] - wallet["legacy_used"] - spent - guest_used)
                 debit += min(free_spent - previous, free_remaining)
@@ -126,6 +140,8 @@ class CreditWallets:
                         raise ValueError("房源点数不足，请先开通会员")
                     raise ValueError("房源点数不足，请先购买房源点数")
                 state = "reserved"
+                if balance.get("unlimited") and not self.ledger.membership_enabled():
+                    db.execute("INSERT INTO rr_preview_unlimited_operations VALUES (?,?)", (account, request_id))
             elif action == "commit":
                 if state not in ("reserved", "committed"):
                     raise ValueError("创建记录尚未确认，请重试")
